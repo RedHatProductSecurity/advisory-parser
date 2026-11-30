@@ -3,11 +3,11 @@
 # License: LGPLv3+
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from advisory_parser.exceptions import AdvisoryParserTextException
 from advisory_parser.flaw import Flaw
-from .utils import get_text_from_url, CVE_REGEX
+from .utils import get_text_from_url, get_blog_post_dates, CVE_REGEX
 
 # Chromium does not publish CVSS scores with their CVEs so these values are
 # best-effort guesses based on impact.
@@ -29,6 +29,18 @@ DATE_FORMAT = "%A, %B %d, %Y"
 CHROME_VERSION_REGEX = r"\d{2,3}\.\d\.\d{4}\.\d{2,3}"
 CHROMIUM_ISSUE_BASE_URL = "https://issues.chromium.org/issues/"
 
+# The blog displays dates in US Pacific time, so the day-precision public
+# date parsed from the post text is interpreted in that timezone before
+# being converted to UTC.
+try:
+    from zoneinfo import ZoneInfo
+
+    PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+except (ImportError, KeyError):
+    # Python < 3.9 or no tz database available: fall back to a fixed offset,
+    # which is at most one hour off (PST vs PDT) for a day-precision date.
+    PACIFIC_TZ = timezone(timedelta(hours=-8))
+
 
 def parse_chrome_advisory(url):
     advisory_text = get_text_from_url(url)
@@ -46,17 +58,41 @@ def parse_chrome_advisory(url):
     # Throw away parts of the text after the blog post
     flaws_text = advisory_text.split(LABELS_FOOTER)[0].strip()
 
-    # Parse out public date
-    match = re.search("^Stable Channel Update for Desktop\n(.+)", flaws_text, re.MULTILINE)
-    if not match:
-        raise AdvisoryParserTextException("Could not find public date in {}".format(url))
+    flaws, warnings = [], []
 
-    try:
-        public_date = datetime.strptime(match.group(1), DATE_FORMAT)
-    except ValueError:
-        raise AdvisoryParserTextException(
-            "Could not parse public date ({}) from {}".format(match.group(1), url)
-        )
+    # Public date: prefer the exact publish timestamp from the blog's JSON
+    # feed and fall back to the date shown in the post text.
+    public_date = None
+    post_dates = get_blog_post_dates(url)
+    if post_dates is not None:
+        published, updated = post_dates
+        public_date = published
+        if updated > published:
+            warnings.append(
+                "Advisory post was edited after publication "
+                "(published {}, updated {}): {}".format(
+                    published.isoformat(), updated.isoformat(), url
+                )
+            )
+
+    if public_date is None:
+        # Day-precision fallback: the blog displays dates in US Pacific
+        # time, so attach that timezone before converting to UTC to keep
+        # the calendar day intact.
+        match = re.search("^Stable Channel Update for Desktop\n(.+)", flaws_text, re.MULTILINE)
+        if not match:
+            raise AdvisoryParserTextException("Could not find public date in {}".format(url))
+
+        try:
+            public_date = (
+                datetime.strptime(match.group(1), DATE_FORMAT)
+                .replace(tzinfo=PACIFIC_TZ)
+                .astimezone(timezone.utc)
+            )
+        except ValueError:
+            raise AdvisoryParserTextException(
+                "Could not parse public date ({}) from {}".format(match.group(1), url)
+            )
 
     # Find Chrome version, e.g. 46.0.2490.71
     try:
@@ -68,8 +104,6 @@ def parse_chrome_advisory(url):
     cve_lines = [line.strip() for line in flaws_text.split("\n") if CVE_REGEX.search(line)]
     if not cve_lines:
         raise AdvisoryParserTextException("Could not find any CVEs in {}".format(url))
-
-    flaws, warnings = [], []
     for line in cve_lines:
         # Parse each line containing information about a CVE, e.g.:
         # [$7500][590275] High CVE-2016-1652: XSS in X. Credit to anonymous.

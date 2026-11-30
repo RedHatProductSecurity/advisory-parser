@@ -1,0 +1,17 @@
+{
+  "version": "1.0",
+  "encoding": "UTF-8",
+  "feed": {
+    "xmlns": "http://www.w3.org/2005/Atom",
+    "id": {"$t": "tag:blogger.com,1999:blog-8982037438137564684"},
+    "title": {"type": "text", "$t": "Chrome Releases"},
+    "entry": [
+      {
+        "id": {"$t": "tag:blogger.com,1999:post-1234567890123456789"},
+        "published": {"$t": "2017-06-15T11:47:00.000-07:00"},
+        "updated": {"$t": "2017-06-15T17:17:25.124-07:00"},
+        "title": {"type": "text", "$t": "Stable Channel Update for Desktop"}
+      }
+    ]
+  }
+}
