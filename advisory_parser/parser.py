@@ -2,6 +2,8 @@
 # Author: Martin Prpič, Red Hat Product Security
 # License: LGPLv3+
 
+from urllib.parse import urlparse
+
 from .parsers import *
 from .exceptions import AdvisoryParserUrlException
 
@@ -29,7 +31,7 @@ class Parser:
         elif "flash-player" in url:
             return parse_flash_advisory(url)
 
-        elif "www.oracle.com" == url:
+        elif urlparse(url).hostname == "www.oracle.com":
             return parse_mysql_advisory(url)
 
         elif "jenkins.io" in url:
