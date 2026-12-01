@@ -1,8 +1,10 @@
-import pytest
+import json
 import time
 from datetime import datetime
 from os import path
 from io import open
+
+import pytest
 
 try:
     from unittest.mock import patch
@@ -11,6 +13,7 @@ except ImportError:
 
 from advisory_parser.exceptions import AdvisoryParserTextException
 from advisory_parser.parsers.mysql import (
+    CSAF_URL_REGEX,
     CVSS_SCORE_REGEX,
     CVSS_SPLIT_REGEX,
     MAX_PAGE_TEXT_CHARS,
@@ -199,46 +202,54 @@ def test_parser_does_not_use_stale_cvss_score(create_mariadb_cve_map, get_reques
     assert "Could not parse CVSSv3 score in CVE-2019-3333" in warnings[0]
 
 
-MARIADB_PAGE = (
-    "Security Vulnerabilities Fixed in MariaDB\n"
-    "Contents\n"
-    "About CVEs\n"
-    "Full List of CVEs fixed in MariaDB\n"
-    "CVEs without specific version numbers:\n"
-    "About CVEs\n"
-    "Full List of CVEs fixed in MariaDB\n"
-    "CVE-2022-32091: MariaDB 10.9.2, MariaDB 10.8.4\n"
-    "CVE-2022-32089: MariaDB 10.9.2, MariaDB 10.4.26\n"
-    "CVE-2005-0004: MariaDB 5.5.66\n"
-    "CVEs without specific version numbers:\n"
-    "CVE-2012-0113: MariaDB 5.1, MariaDB 5.5\n"
-    "CVE-1999-1234: MariaDB 5.5.10\n"
-    "Footer\n"
+MARIADB_COMMUNITY_PAGE = (
+    "# Security Vulnerabilities (CVE) Fixed in MariaDB Community Server\n"
+    "\n"
+    "## Table of Fixed Security Vulnerabilities\n"
+    "\n"
+    "### 2022\n"
+    "\n"
+    "| CVE ID (with cve.org link) | CVE Published | CVSS base score (v3.1) | Community Server Releases |\n"
+    "| --- | --- | --- | --- |\n"
+    "| [CVE-2022-32091](https://www.cve.org/CVERecord?id=CVE-2022-32091) | 2022-07-06 | 7.5 | [10.9.2](https://mariadb.com/docs/release-notes/community-server/10.9/10.9.2.md) (2022-08-03), [10.8.4](https://mariadb.com/docs/release-notes/community-server/10.8/10.8.4.md) (2022-08-03) |\n"
+    "| [CVE-2022-32089](https://www.cve.org/CVERecord?id=CVE-2022-32089) | 2022-07-06 | 6.5 | [Connector/C 3.3.2](https://mariadb.com/docs/release-notes/connectors/c/3.3/3.3.2.md) (2022-08-03), [10.4.26](https://mariadb.com/docs/release-notes/community-server/10.4/10.4.26.md) (2022-08-03) |\n"
+    "| [CVE-2005-0004](https://www.cve.org/CVERecord?id=CVE-2005-0004) | 2018-10-04 | 5.0 | [5.5.66](https://mariadb.com/docs/release-notes/community-server/5.5/5.5.66.md) (2012-04-12) |\n"
+)
+
+MARIADB_ENTERPRISE_PAGE = (
+    "# Security Vulnerabilities (CVE) Fixed in MariaDB Enterprise Server\n"
+    "\n"
+    "| CVE ID (with cve.org link) | CVE Published | CVSS base score (v3.1) | Enterprise Server Releases |\n"
+    "| --- | --- | --- | --- |\n"
+    "| [CVE-2022-32091](https://www.cve.org/CVERecord?id=CVE-2022-32091) | 2022-07-06 | 7.5 | [10.6.8-5](https://mariadb.com/docs/release-notes/enterprise-server/10.6/10.6.8-5.md) (2022-08-03) |\n"
 )
 
 
-@patch("advisory_parser.parsers.mysql.get_text_from_url")
-def test_create_mariadb_cve_map(get_text_from_url):
-    get_text_from_url.return_value = MARIADB_PAGE
+@patch("advisory_parser.parsers.mysql.get_request")
+def test_create_mariadb_cve_map(get_request):
+    # The CVE list is split across the Community Server and Enterprise Server
+    # markdown pages; releases of other products (e.g. connectors) listed
+    # alongside the server releases are skipped, and versions seen on both
+    # pages are merged and deduplicated.
+    get_request.side_effect = [
+        MARIADB_COMMUNITY_PAGE.encode("utf-8"),
+        MARIADB_ENTERPRISE_PAGE.encode("utf-8"),
+    ]
 
-    # Only CVEs between the last "Full List of CVEs fixed in MariaDB" header
-    # and the last "CVEs without specific version numbers" header count; both
-    # markers also appear in the table of contents at the top of the page.
     assert create_mariadb_cve_map() == {
-        "CVE-2022-32091": ["10.9.2", "10.8.4"],
-        "CVE-2022-32089": ["10.9.2", "10.4.26"],
+        "CVE-2022-32091": ["10.9.2", "10.8.4", "10.6.8-5"],
+        "CVE-2022-32089": ["10.4.26"],
         "CVE-2005-0004": ["5.5.66"],
     }
 
 
-@patch("advisory_parser.parsers.mysql.get_text_from_url")
-def test_create_mariadb_cve_map_hostile_page(get_text_from_url):
-    # A page with the start marker but no end marker must fail fast instead
-    # of scanning quadratically like the old greedy re.DOTALL match.
-    get_text_from_url.return_value = (
-        "Security Vulnerabilities Fixed in MariaDB\n"
-        "Full List of CVEs fixed in MariaDB\n" + "\n" * 200000
-    )
+@patch("advisory_parser.parsers.mysql.get_request")
+def test_create_mariadb_cve_map_hostile_page(get_request):
+    # A page without any parsable CVE table rows must fail fast instead of
+    # scanning the page quadratically.
+    get_request.return_value = (
+        "Security Vulnerabilities Fixed in MariaDB\n" + "\n" * 200000
+    ).encode("utf-8")
 
     start = time.perf_counter()
     with pytest.raises(AdvisoryParserTextException):
@@ -247,11 +258,11 @@ def test_create_mariadb_cve_map_hostile_page(get_text_from_url):
     assert time.perf_counter() - start < 2.0
 
 
-@patch("advisory_parser.parsers.mysql.get_text_from_url")
-def test_create_mariadb_cve_map_caps_page(get_text_from_url):
-    # The page is capped before it is scanned, so markers beyond the cap
-    # are not seen and parsing fails rather than scanning unbounded text.
-    get_text_from_url.return_value = "x" * MAX_PAGE_TEXT_CHARS + MARIADB_PAGE
+@patch("advisory_parser.parsers.mysql.get_request")
+def test_create_mariadb_cve_map_caps_page(get_request):
+    # The page is capped before it is scanned, so a table beyond the cap
+    # is not seen and parsing fails rather than scanning unbounded text.
+    get_request.return_value = ("x" * MAX_PAGE_TEXT_CHARS + MARIADB_COMMUNITY_PAGE).encode("utf-8")
 
     with pytest.raises(AdvisoryParserTextException):
         create_mariadb_cve_map()
@@ -310,3 +321,145 @@ def test_cvss_score_regex_hostile_input():
 
     assert match is None
     assert time.perf_counter() - start < 2.0
+
+
+MYSQL_CSAF_URL = "https://www.oracle.com/docs/tech/security-alerts/cpuoct2026csaf.json"
+
+MYSQL_CSAF_DOCUMENT = {
+    "document": {
+        "csaf_version": "2.0",
+        "title": "Oracle Critical Patch Update Advisory - October 2026 - Oracle CSAF",
+    },
+    "vulnerabilities": [
+        {
+            # MySQL Server vulnerability with the CVSS sentence in its note
+            "cve": "CVE-2026-1111",
+            "notes": [
+                {
+                    "category": "description",
+                    "text": "Vulnerability in the MySQL Server component of Oracle MySQL "
+                    "(subcomponent: Server: DDL).  Supported versions that are affected "
+                    "are 8.0.15 and prior.  CVSS 3.1 Base Score 7.5 (Confidentiality "
+                    "impacts).  CVSS Vector: "
+                    "(CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N).",
+                }
+            ],
+        },
+        {
+            # MySQL Server vulnerability with only a structured CVSSv3 score
+            "cve": "CVE-2026-2222",
+            "notes": [
+                {
+                    "category": "description",
+                    "text": "Vulnerability in the MySQL Server component of Oracle MySQL "
+                    "(subcomponent: InnoDB).  Supported versions that are affected are "
+                    "8.0.15 and prior.",
+                }
+            ],
+            "scores": [
+                {
+                    "cvss_v3": {
+                        "baseScore": 4.9,
+                        "baseSeverity": "MEDIUM",
+                        "vectorString": "CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:N/I:N/A:H",
+                        "version": "3.1",
+                    }
+                }
+            ],
+        },
+        {
+            # MySQL Server vulnerability without any CVSS information
+            "cve": "CVE-2026-3333",
+            "notes": [
+                {
+                    "category": "description",
+                    "text": "Vulnerability in the MySQL Server component of Oracle MySQL "
+                    "(subcomponent: InnoDB).  Supported versions that are affected are "
+                    "8.0.15 and prior.",
+                }
+            ],
+        },
+        {
+            # Non-MySQL vulnerability; the CSAF document covers every Oracle
+            # product, so these are skipped without a warning
+            "cve": "CVE-2026-4444",
+            "notes": [
+                {
+                    "category": "description",
+                    "text": "Vulnerability in the Oracle Java SE product of Oracle Java SE "
+                    "(component: Networking).  Supported versions that are affected are "
+                    "8.0.15 and prior.",
+                }
+            ],
+        },
+    ],
+}
+
+
+def test_csaf_url_regex():
+    assert CSAF_URL_REGEX.search(MYSQL_CSAF_URL)
+    assert CSAF_URL_REGEX.search(
+        "https://www.oracle.com/a/tech/docs/security-alerts/cpujul2027csaf.json#foo=bar"
+    )
+    # HTML CPU page URLs are not CSAF URLs
+    assert not CSAF_URL_REGEX.search(
+        "https://www.oracle.com/security-alerts/cpuoct2026verbose.html"
+    )
+
+
+@patch("advisory_parser.parsers.mysql.get_request")
+@patch("advisory_parser.parsers.mysql.create_mariadb_cve_map")
+def test_csaf_parser(create_mariadb_cve_map, get_request):
+    get_request.return_value = json.dumps(MYSQL_CSAF_DOCUMENT).encode("utf-8")
+    create_mariadb_cve_map.return_value = {"CVE-2026-1111": ["10.11.9"]}
+
+    flaws, warnings = parse_mysql_advisory(MYSQL_CSAF_URL)
+
+    assert len(warnings) == 1
+    assert "Could not identify CVSS score in CVE-2026-3333" in warnings[0]
+
+    assert len(flaws) == 2
+
+    assert vars(flaws[0]) == {
+        "cves": ["CVE-2026-1111"],
+        "summary": "mysql: Server: DDL unspecified vulnerability (CPU Oct 2026)",
+        "public_date": datetime(2026, 10, 20).date(),
+        "cvss3": "7.5/CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        "cvss2": None,
+        "impact": "important",
+        "description": "Vulnerability in the MySQL Server component of Oracle MySQL "
+        "(subcomponent: Server: DDL). Supported versions that are affected are 8.0.15 "
+        "and prior.",
+        "fixed_in": {"mysql": ["8.0.16"], "mariadb": ["10.11.9"]},
+        "from_url": "https://www.oracle.com/security-alerts/cpuoct2026.html#AppendixMSQL",
+        "advisory_id": "CPU Oct 2026",
+    }
+
+    # The second flaw has no CVSS sentence in its description, so its CVSSv3
+    # score comes from the structured "scores" object.
+    assert flaws[1].cves == ["CVE-2026-2222"]
+    assert flaws[1].cvss3 == "4.9/CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:N/I:N/A:H"
+    assert flaws[1].impact == "moderate"
+    assert flaws[1].fixed_in == {"mysql": ["8.0.16"]}
+
+
+@patch("advisory_parser.parsers.mysql.get_request")
+@patch("advisory_parser.parsers.mysql.create_mariadb_cve_map")
+def test_csaf_parser_continues_without_mariadb_map(create_mariadb_cve_map, get_request):
+    # The MariaDB CVE list has moved several times over the years; when it
+    # cannot be parsed, parsing continues without MariaDB fixed-in versions
+    # and reports a warning instead of failing.
+    get_request.return_value = json.dumps(MYSQL_CSAF_DOCUMENT).encode("utf-8")
+    create_mariadb_cve_map.side_effect = AdvisoryParserTextException(
+        "Could not parse the MariaDB CVE list"
+    )
+
+    flaws, warnings = parse_mysql_advisory(MYSQL_CSAF_URL)
+
+    assert len(flaws) == 2
+    assert flaws[0].fixed_in == {"mysql": ["8.0.16"]}
+
+    assert len(warnings) == 2
+    assert "Could not parse the MariaDB CVE list" in warnings[0]
+    assert "continuing without MariaDB fixed-in versions" in warnings[0]
+    assert "Could not identify CVSS score in CVE-2026-3333" in warnings[1]
